@@ -122,6 +122,12 @@ namespace SamplePlugin
         public bool RemoteControlPaused { get; set; } = false;
         public List<FriendEntry> Friends { get; set; } = new List<FriendEntry>();
 
+        // --- ONLINE ---
+        public bool OnlineEnabled { get; set; } = false;
+        public string RelayServer { get; set; } = "https://ntfy.sh";
+        public string MyPeerId { get; set; } = "";
+        public string? MyDisplayName { get; set; } = "";
+
         public bool KeepCollar { get; set; } = false;
         public bool SkipDareWarningMedium { get; set; } = false;
         public bool SkipDareWarningHard { get; set; } = false;

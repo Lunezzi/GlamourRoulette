@@ -138,8 +138,8 @@ namespace SamplePlugin
 
             UiGradientLine(w, UiAccent, UiAccent);
             DrawStatusLine(isGlamourerConnected ? UiOk : UiDanger, isGlamourerConnected ? "Glamourer connected" : "Glamourer not found");
-            DrawStatusLine(Config.RemoteControlPaused ? UiGold : (Config.Friends.Count > 0 ? UiCool : UiDim),
-                Config.RemoteControlPaused ? "Remote control paused" : $"{Config.Friends.Count} friend(s) linked");
+            DrawStatusLine(Config.RemoteControlPaused ? UiGold : (Config.Friends.Count(x => x.State == PairState.Paired) > 0 ? UiCool : UiDim),
+                Config.RemoteControlPaused ? "Remote control paused" : $"{Config.Friends.Count(x => x.State == PairState.Paired)} friend(s) linked");
             DrawStatusLine(AnyLockActive() ? UiDanger : UiOk, AnyLockActive() ? "Locks active" : "Nothing locked");
             ImGui.Spacing();
 

@@ -184,6 +184,9 @@ namespace SamplePlugin
                     }
                 }
             }
+
+            this.PluginInterface.UiBuilder.Draw += DrawHouseLockRequestOverlay;
+            InitOnline(pluginLog);
         }
 
         // NEW ID
@@ -338,7 +341,16 @@ namespace SamplePlugin
                  (d.Type == DareType.RussianRoulette && Config.AllowRussianRouletteDares) || (d.Type == DareType.PublicSpeaker && Config.AllowPublicSpeakerDares) || (d.Type == DareType.HouseArrest && Config.AllowHouseArrestDares))
             ).ToList();
 
-            if (validDares.Count == 0) return;
+            // A dare requested by a friend can only be one of the kinds that friend may roll, and not longer than their limit.
+            var remoteFilter = remoteDareTypeFilter;
+            if (remoteFilter != null)
+            {
+                validDares = validDares.Where(d => remoteFilter.Contains(d.Type) &&
+                    (remoteDareMaxSeconds <= 0 || d.TotalDurationSeconds <= remoteDareMaxSeconds)).ToList();
+                remoteDareTypeFilter = null;
+            }
+
+            if (validDares.Count == 0) { ChatGui.Print("[Glamour Dares] No dare matches what is allowed here."); return; }
 
             Config.StatDareSpins++;
             Config.Save();
@@ -560,6 +572,9 @@ namespace SamplePlugin
             DateTime now = DateTime.Now;
 
             glamourLock.Tick(msg => ChatGui.PrintError(msg));
+
+            // Online: receive friend messages and send permission updates.
+            if (ClientState.IsLoggedIn) { TickOnline(); FlushPermsPing(); }
 
             // Preset outfit dares: put the outfit back if it is changed (without Glamourer's lock, so mods keep working).
             if (Config.IsDareActive && Config.ActiveOutfitDarePreset != Guid.Empty)
@@ -843,6 +858,8 @@ namespace SamplePlugin
 
         public void Dispose()
         {
+            DisposeOnline();
+            this.PluginInterface.UiBuilder.Draw -= DrawHouseLockRequestOverlay;
             this.hardLock.Dispose();
             this.glamourLock.ReleaseAll();
             this.PluginInterface.UiBuilder.Draw -= DrawCoopOverlay; this.PluginInterface.UiBuilder.Draw -= DrawDareCoopOverlay; this.ChatGui.ChatMessage -= OnChatMessage;

@@ -7,6 +7,21 @@ namespace SamplePlugin
     /// <summary>What a friend can ask your plugin to do to you.</summary>
     public enum RemoteAction { StripRoulette, DareRoulette, HouseLock }
 
+    /// <summary>Where a friend entry is in the pairing process.</summary>
+    public enum PairState
+    {
+        /// <summary>Old offline-only entry (no link to another player). Kept so old saves still load.</summary>
+        Local,
+        /// <summary>You created an invite code and are waiting for your friend to type it in.</summary>
+        InviteWaiting,
+        /// <summary>You typed in a friend's code and are waiting for them to accept.</summary>
+        JoinWaiting,
+        /// <summary>Someone used your code. You must Accept or Decline.</summary>
+        AwaitingAccept,
+        /// <summary>Linked. Requests can be sent and received.</summary>
+        Paired
+    }
+
     /// <summary>
     /// What one friend is allowed to do. EVERYTHING defaults to "not allowed"
     /// so a new friend can do nothing until you say so.
@@ -26,7 +41,7 @@ namespace SamplePlugin
 
         public bool AllowHouseLock { get; set; } = false;
 
-        // Longest lock they may set (Strip Roulette lock time and House Lock), in minutes.
+        // Longest lock they may set (Strip Roulette lock time, House Lock and dare length), in minutes.
         public int MaxLockMinutes { get; set; } = 30;
 
         public bool AllowsDifficulty(DareDifficulty d)
@@ -59,10 +74,37 @@ namespace SamplePlugin
         public string Name { get; set; } = "Friend";
         public bool Paused { get; set; } = false;
         public DateTime AddedAt { get; set; } = DateTime.Now;
+
+        /// <summary>What THEY may do to YOU (you edit this).</summary>
         public FriendPermissions Permissions { get; set; } = new FriendPermissions();
+
+        // ---------------- online pairing (filled in by Plugin_Online.cs) ----------------
+        public PairState State { get; set; } = PairState.Local;
+
+        /// <summary>The friend's anonymous id, once paired.</summary>
+        public string PeerId { get; set; } = "";
+        public string PendingPeerId { get; set; } = "";
+        public string PendingPeerName { get; set; } = "";
+
+        /// <summary>One-time secret from the invite code. Only used while pairing; cleared afterwards.</summary>
+        public string BootstrapSecretB64 { get; set; } = "";
+        /// <summary>The long-term shared key. KEEP SECRET (it is stored in your plugin config).</summary>
+        public string PairKeyB64 { get; set; } = "";
+        /// <summary>The code you give to your friend (only while the invite is waiting).</summary>
+        public string InviteCode { get; set; } = "";
+        public DateTime PairingStartedUtc { get; set; } = DateTime.MinValue;
+        public DateTime LastSeenUtc { get; set; } = DateTime.MinValue;
+
+        /// <summary>What YOU may do to THEM (they send this to you).</summary>
+        public FriendPermissions GrantedToMe { get; set; } = new FriendPermissions();
+
+        // Result of the last request you sent to them.
+        public string LastResult { get; set; } = "";
+        public bool LastResultOk { get; set; } = false;
+        public DateTime LastResultAtUtc { get; set; } = DateTime.MinValue;
     }
 
-    /// <summary>A request a friend wants to make. (Stage 3 will build these from network messages.)</summary>
+    /// <summary>A request a friend wants to make.</summary>
     public readonly struct RemoteRequest
     {
         public RemoteAction Action { get; }
