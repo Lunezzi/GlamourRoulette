@@ -3,7 +3,7 @@
     "Author": "Lunezzi",
     "Name": "Glamour Roulette",
     "InternalName": "SamplePlugin",
-    "AssemblyVersion": "0.0.0.2",
+    "AssemblyVersion": "0.0.0.3",
     "Description": "A high-stakes fashion and roleplay experience powered by Glamourer. Risk your outfit in the Strip Roulette or submit to 150+ dynamic Dare Games featuring live motion sensors, speed scanners, and forced chat confessions. Will you endure the humiliation, or will you beg for the safeword? Type /roulette to open the Hub and let fate decide your wardrobe.",
     "ApplicableVersion": "any",
     "DalamudApiLevel": 15,
