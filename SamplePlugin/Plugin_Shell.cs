@@ -15,6 +15,8 @@ namespace SamplePlugin
 
         private int shellSection = 0;       // 0 Home, 1 Strip Roulette, 2 Dare Games, 3 Friends, 4 Achievements
         private bool shellFocusNext = false;
+        private bool shellMinimized = false;
+        private Vector2 shellLastPos = new Vector2(120, 120);
         private bool rouletteMirror, daresMirror, friendsMirror, achMirror;
 
         private static readonly string[] NavTitles = { "HOME", "STRIP ROULETTE", "DARE GAMES", "FRIENDS", "ACHIEVEMENTS" };
@@ -35,12 +37,12 @@ namespace SamplePlugin
         private void DrawWindows()
         {
             // Old code opens "windows" by setting these flags. They are now pages of the main window.
-            if (drawRoulette && !rouletteMirror) { shellSection = 1; drawHub = true; shellFocusNext = true; }
-            if (drawDares && !daresMirror) { shellSection = 2; drawHub = true; shellFocusNext = true; }
-            if (drawFriends && !friendsMirror) { shellSection = 3; drawHub = true; shellFocusNext = true; }
-            if (drawAchievements && !achMirror) { shellSection = 4; drawHub = true; shellFocusNext = true; }
-            if (focusRouletteNextFrame) { shellSection = 1; drawHub = true; shellFocusNext = true; focusRouletteNextFrame = false; }
-            if (focusDaresNextFrame) { shellSection = 2; drawHub = true; shellFocusNext = true; focusDaresNextFrame = false; }
+            if (drawRoulette && !rouletteMirror) { shellSection = 1; drawHub = true; shellFocusNext = true; shellMinimized = false; }
+            if (drawDares && !daresMirror) { shellSection = 2; drawHub = true; shellFocusNext = true; shellMinimized = false; }
+            if (drawFriends && !friendsMirror) { shellSection = 3; drawHub = true; shellFocusNext = true; shellMinimized = false; }
+            if (drawAchievements && !achMirror) { shellSection = 4; drawHub = true; shellFocusNext = true; shellMinimized = false; }
+            if (focusRouletteNextFrame) { shellSection = 1; drawHub = true; shellFocusNext = true; shellMinimized = false; focusRouletteNextFrame = false; }
+            if (focusDaresNextFrame) { shellSection = 2; drawHub = true; shellFocusNext = true; shellMinimized = false; focusDaresNextFrame = false; }
 
             // Keep the flags true while their page is showing (some pop-ups use them as their "open" switch).
             drawRoulette = rouletteMirror = drawHub && shellSection == 1;
@@ -48,7 +50,7 @@ namespace SamplePlugin
             drawFriends = friendsMirror = drawHub && shellSection == 3;
             drawAchievements = achMirror = drawHub && shellSection == 4;
 
-            if (drawHub) DrawShell();
+            if (drawHub) { if (shellMinimized) DrawMiniBar(); else DrawShell(); }
             if (isPunishmentSpin) DrawPunishmentPopup();
         }
 
@@ -70,6 +72,7 @@ namespace SamplePlugin
                 var wp = ImGui.GetWindowPos();
                 var ws = ImGui.GetWindowSize();
                 var wdl = ImGui.GetWindowDrawList();
+                shellLastPos = wp;
 
                 // background gradient, rail panel and divider
                 wdl.AddRectFilledMultiColor(wp, new Vector2(wp.X + ws.X, wp.Y + ws.Y), UiCol(UiBgPanel), UiCol(UiBgPanel), UiCol(UiBgDeep), UiCol(UiBgDeep));
@@ -93,6 +96,54 @@ namespace SamplePlugin
                 ImGui.EndChild();
 
                 DrawRouletteWarningPopup();
+            }
+            ImGui.End();
+            PopTheme();
+        }
+
+
+        // ------------------------------------------------------------------ minimised bar
+        /// <summary>Round minimise button (a dash). Returns true when clicked.</summary>
+        private bool UiMinimizeButton(string id)
+        {
+            var size = new Vector2(28, 28);
+            var pos = ImGui.GetCursorScreenPos();
+            bool clicked = ImGui.InvisibleButton(id, size);
+            bool hovered = ImGui.IsItemHovered();
+            var dl = ImGui.GetWindowDrawList();
+            var c = new Vector2(pos.X + 14, pos.Y + 14);
+            dl.AddCircleFilled(c, 14f, UiCol(hovered ? UiAccent : UiBgRaised, hovered ? 0.85f : 1f));
+            dl.AddLine(new Vector2(c.X - 6, c.Y + 4), new Vector2(c.X + 6, c.Y + 4), UiCol(UiText), 2f);
+            if (hovered) ImGui.SetTooltip("Minimise");
+            return clicked;
+        }
+
+        /// <summary>The small bar shown while the main window is minimised.</summary>
+        private void DrawMiniBar()
+        {
+            PushTheme();
+            ImGui.SetNextWindowPos(shellLastPos, ImGuiCond.Appearing);
+            var flags = ImGuiWindowFlags.NoTitleBar | ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoScrollbar
+                      | ImGuiWindowFlags.NoCollapse | ImGuiWindowFlags.NoFocusOnAppearing;
+            if (ImGui.Begin("Glamour Games Mini###GlamourGamesMini", flags))
+            {
+                DrawOverlayAccent();
+                bool locked = AnyLockActive();
+                ImGui.TextColored(UiText, "GLAMOUR GAMES");
+                ImGui.SameLine();
+                ImGui.TextColored(locked ? UiDanger : UiOk, locked ? "LOCKED" : "FREE");
+
+                if (Config.DarePreparationActive && pendingDareObj != null)
+                {
+                    double prepLeft = 60 - (DateTime.Now - Config.DarePreparationStartTime).TotalSeconds;
+                    if (prepLeft < 0) prepLeft = 0;
+                    ImGui.TextColored(UiGold, $"Dare waiting for you: {(int)prepLeft}s left");
+                }
+
+                if (UiGlowButton("##miniRestore", "Open", new Vector2(110, 30), UiAccent)) shellMinimized = false;
+                ImGui.SameLine();
+                if (UiCloseButton("##miniClose")) { drawHub = false; shellMinimized = false; }
+                if (ImGui.IsItemHovered()) ImGui.SetTooltip("Close");
             }
             ImGui.End();
             PopTheme();
@@ -189,11 +240,13 @@ namespace SamplePlugin
 
             // close button and live status chip (top right)
             ImGui.SetCursorScreenPos(new Vector2(hp.X + cw - 42, hp.Y + 14));
-            if (UiCloseButton("##closeShell")) drawHub = false;
+            if (UiCloseButton("##closeShell")) { drawHub = false; shellMinimized = false; }
+            ImGui.SetCursorScreenPos(new Vector2(hp.X + cw - 76, hp.Y + 14));
+            if (UiMinimizeButton("##minShell")) shellMinimized = true;
             bool locked = AnyLockActive();
             string chipText = locked ? "LOCKED" : "FREE";
             float chipW = ImGui.CalcTextSize(chipText).X + 32f;
-            UiChipAt(new Vector2(hp.X + cw - 42 - chipW - 12, hp.Y + 16), chipText, locked ? UiDanger : UiOk);
+            UiChipAt(new Vector2(hp.X + cw - 76 - chipW - 12, hp.Y + 16), chipText, locked ? UiDanger : UiOk);
 
             // sub-page pills
             ImGui.SetCursorScreenPos(new Vector2(hp.X + 12, hp.Y + hh + 12));

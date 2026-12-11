@@ -355,6 +355,7 @@ namespace SamplePlugin
             b = p.AllowStripRoulette; if (ImGui.Checkbox("Strip Roulette", ref b)) { p.AllowStripRoulette = b; changed = true; }
             b = p.AllowDareRoulette; if (ImGui.Checkbox("Dare Roulette", ref b)) { p.AllowDareRoulette = b; changed = true; }
             b = p.AllowHouseLock; if (ImGui.Checkbox("Timed House Lock (separate from dares)", ref b)) { p.AllowHouseLock = b; changed = true; }
+            b = p.AllowSendDare; if (ImGui.Checkbox("Send me a specific dare (one from their unlocked list)", ref b)) { p.AllowSendDare = b; changed = true; }
 
             ImGui.Spacing();
             ImGui.Text("Dare modes they may request:");
@@ -400,7 +401,7 @@ namespace SamplePlugin
             if (!IsOnline)
                 ImGui.TextColored(UiGold, "You are offline. Turn on \"Online\" at the top to send requests.");
 
-            bool any = g.AllowStripRoulette || g.AllowDareRoulette || g.AllowHouseLock;
+            bool any = g.AllowStripRoulette || g.AllowDareRoulette || g.AllowHouseLock || g.AllowSendDare;
             if (!any)
             {
                 ImGui.PushTextWrapPos(0f);
@@ -453,6 +454,15 @@ namespace SamplePlugin
                     ImGui.SliderInt("Length, min##reqHouse", ref reqHouseMinutes, 1, max);
                     if (ImGui.Button($"House Lock {f.Name}##reqHouseBtn"))
                         SendRequest(f, RemoteAction.HouseLock, DareDifficulty.Medium, reqHouseMinutes);
+                    ImGui.Spacing();
+                }
+
+                if (g.AllowSendDare)
+                {
+                    ImGui.TextColored(UiCool, "Send a dare");
+                    ImGui.PushTextWrapPos(0f);
+                    ImGui.TextColored(UiDim, $"{f.Name} lets you send them a dare you have already unlocked. Open the Dare List, expand an unlocked dare and press \"Send to friend\".");
+                    ImGui.PopTextWrapPos();
                 }
             }
 

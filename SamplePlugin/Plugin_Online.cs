@@ -39,6 +39,25 @@ namespace SamplePlugin
         private DateTime remoteDareFilterAtUtc = DateTime.MinValue;
         private int remoteDareMaxSeconds = 0;
 
+        // Which friend asked for the dare that is rolling / running, so we can tell them what happened.
+        private Guid pendingDareRequesterFriendId = Guid.Empty;   // a request is waiting for your Accept
+        private Guid activeRemoteDareFriendId = Guid.Empty;       // that friend's dare is rolling or running
+        private bool remoteDareEndedOk = false;
+
+        // A friend sent you ONE specific dare (from their album); it waits here until you answer.
+        private bool hasPendingSpecificDare = false;
+        private DareDef? pendingSpecificDare = null;
+        private Guid pendingSpecificFriendId = Guid.Empty;
+        private string pendingSpecificFrom = "";
+        private DareDifficulty pendingSpecificDifficulty = DareDifficulty.Medium;
+        private DateTime pendingSpecificAtUtc = DateTime.MinValue;
+
+        // The "Send to friend" popup in the Dare List.
+        private DareDef? sendDareTarget = null;
+        private bool openSendDarePopup = false;
+        private int sendDareFriendIdx = 0;
+        private int sendDareDifficulty = (int)DareDifficulty.Medium;
+
         private static readonly JsonSerializerOptions EnvelopeJson = new JsonSerializerOptions
         {
             DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
@@ -257,7 +276,7 @@ namespace SamplePlugin
         // ============================================================ per-frame work
         private bool BusyForRemote()
             => isSpinning || isRevealing || isLocked || Config.IsDareActive || Config.DarePreparationActive
-               || isSpinningDare || hasPendingCoopRequest || hasPendingDareRequest || hasPendingHouseLock;
+               || isSpinningDare || hasPendingCoopRequest || hasPendingDareRequest || hasPendingHouseLock || hasPendingSpecificDare;
 
         private void TickOnline()
         {
@@ -266,7 +285,16 @@ namespace SamplePlugin
             {
                 bool declined = !hasPendingDareRequest && Config.StatDareCoopAccepted == remoteDareFilterBase
                                 && (DateTime.UtcNow - remoteDareFilterAtUtc).TotalSeconds > 3;
-                if (declined || (DateTime.UtcNow - remoteDareFilterAtUtc).TotalMinutes > 15) remoteDareTypeFilter = null;
+                if (declined && pendingDareRequesterFriendId != Guid.Empty)
+                {
+                    var declinedBy = Config.Friends.FirstOrDefault(x => x.Id == pendingDareRequesterFriendId);
+                    if (declinedBy != null && declinedBy.State == PairState.Paired) SendResponse(declinedBy, false, "They declined the dare challenge.");
+                }
+                if (declined || (DateTime.UtcNow - remoteDareFilterAtUtc).TotalMinutes > 15)
+                {
+                    remoteDareTypeFilter = null;
+                    pendingDareRequesterFriendId = Guid.Empty;
+                }
             }
 
             if (relay == null) return;
@@ -422,6 +450,29 @@ namespace SamplePlugin
         private void SendResponse(FriendEntry f, bool ok, string message)
             => SendTo(f, false, new Envelope { T = "response", Ok = ok, Message = message });
 
+        // ============================================================ telling the friend what happened to their dare
+        /// <summary>Sends a progress message to the friend whose request produced the current dare (nothing if there is none).</summary>
+        private void SendDareUpdate(bool ok, string message)
+        {
+            if (activeRemoteDareFriendId == Guid.Empty) return;
+            var f = Config.Friends.FirstOrDefault(x => x.Id == activeRemoteDareFriendId);
+            if (f == null || f.State != PairState.Paired) return;
+            SendResponse(f, ok, message);
+        }
+
+        /// <summary>One readable line about a dare: title, kind, length and what it is.</summary>
+        private static string DareSummary(DareDef d)
+        {
+            string length = "";
+            if (d.TotalDurationSeconds > 0)
+            {
+                int m = d.TotalDurationSeconds / 60, s = d.TotalDurationSeconds % 60;
+                length = m > 0 ? (s > 0 ? $", {m} min {s}s" : $", {m} min") : $", {s}s";
+            }
+            else if (d.TargetDistanceMeters > 0) length = $", {d.TargetDistanceMeters:0} m";
+            return $"\"{d.Title}\" ({RemotePolicy.DareTypeLabel(d.Type)}{length}). {d.Description}";
+        }
+
         private void HandleRequest(FriendEntry f, Envelope env)
         {
             if (!Enum.TryParse<RemoteAction>(env.Action, out var action)) { SendResponse(f, false, "Unknown request."); return; }
@@ -429,7 +480,7 @@ namespace SamplePlugin
             if (!string.IsNullOrEmpty(env.Diff)) Enum.TryParse(env.Diff, out diff);
             int minutes = Math.Clamp(env.Minutes, 0, 1440);
 
-            var request = new RemoteRequest(action, diff, minutes);
+            var request = new RemoteRequest(action, diff, minutes, env.DareId ?? 0);
             var result = RemotePolicy.Check(Config, f, request, BusyForRemote());
             if (!result.Allowed) { SendResponse(f, false, result.Reason); return; }
 
@@ -445,6 +496,7 @@ namespace SamplePlugin
                 case RemoteAction.DareRoulette:
                     if (!isGlamourerConnected) { SendResponse(f, false, "Glamourer is not available for them right now."); return; }
                     pendingDareRequesterName = f.Name;
+                    pendingDareRequesterFriendId = f.Id;
                     pendingDareReqDifficulty = diff;
                     hasPendingDareRequest = true;
                     remoteDareTypeFilter = RemotePolicy.GetEffectiveDareTypes(Config, f);
@@ -452,6 +504,25 @@ namespace SamplePlugin
                     remoteDareFilterAtUtc = DateTime.UtcNow;
                     remoteDareMaxSeconds = f.Permissions.MaxLockMinutes * 60;
                     break;
+
+                case RemoteAction.SendDare:
+                {
+                    if (!isGlamourerConnected) { SendResponse(f, false, "Glamourer is not available for them right now."); return; }
+                    var sentDare = DaresCatalog.Dares.FirstOrDefault(x => x.Id == (env.DareId ?? 0));
+                    if (sentDare == null) { SendResponse(f, false, "That dare does not exist in their version of the plugin."); return; }
+                    if (!CheckLocationRequirement(ClientState.TerritoryType, sentDare.RequiredLocation))
+                    {
+                        SendResponse(f, false, $"That dare can only be done {DareLocationText(sentDare.RequiredLocation)}, and they are not there right now.");
+                        return;
+                    }
+                    pendingSpecificDare = sentDare;
+                    pendingSpecificFriendId = f.Id;
+                    pendingSpecificFrom = f.Name;
+                    pendingSpecificDifficulty = diff;
+                    pendingSpecificAtUtc = DateTime.UtcNow;
+                    hasPendingSpecificDare = true;
+                    break;
+                }
 
                 case RemoteAction.HouseLock:
                     pendingHouseLockFrom = f.Name;
@@ -462,7 +533,186 @@ namespace SamplePlugin
             }
 
             SendResponse(f, true, "Delivered. Waiting for them to accept.");
-            ChatGui.Print($"[Glamour Online] {f.Name} sent you a {action} request.");
+            ChatGui.Print(action == RemoteAction.SendDare
+                ? $"[Glamour Online] {f.Name} sent you a dare!"
+                : $"[Glamour Online] {f.Name} sent you a {action} request.");
+        }
+
+        // ============================================================ sending one specific dare to a friend
+        public void SendDareRequest(FriendEntry f, DareDef dare, DareDifficulty difficulty)
+        {
+            if (f.State != PairState.Paired || relay == null) return;
+            SendTo(f, false, new Envelope { T = "request", Action = RemoteAction.SendDare.ToString(), Diff = difficulty.ToString(), DareId = dare.Id });
+            f.LastResult = $"Dare \"{dare.Title}\" sent on {difficulty}. Waiting for an answer...";
+            f.LastResultOk = true;
+            f.LastResultAtUtc = DateTime.UtcNow;
+        }
+
+        private static string DareLocationText(DareLocation l)
+        {
+            switch (l)
+            {
+                case DareLocation.CityOnly: return "in a city";
+                case DareLocation.HousingIndoorOnly: return "inside a house";
+                case DareLocation.HousingYardOnly: return "in a housing yard";
+                case DareLocation.DutyOnly: return "inside a duty";
+                default: return "anywhere";
+            }
+        }
+
+        /// <summary>Empty text = this friend would accept the dare. Otherwise the reason they would not.</summary>
+        private static string SendDareBlocker(FriendPermissions g, DareDef dare)
+        {
+            if (!g.AllowSendDare) return "has not allowed you to send dares";
+            if (!g.AllowEasy && !g.AllowMedium && !g.AllowHard) return "has not allowed any dare mode";
+            if (!g.AllowedDareTypes.Contains(dare.Type)) return $"does not accept {RemotePolicy.DareTypeLabel(dare.Type)} dares";
+            if (dare.TotalDurationSeconds > g.MaxLockMinutes * 60) return $"limits dares to {g.MaxLockMinutes} min";
+            return "";
+        }
+
+        /// <summary>The "Send to friend" popup. Call it once per frame from the Dare List page (outside any child window).</summary>
+        private void DrawSendDarePopup()
+        {
+            const string PopupName = "Send dare to a friend##sendDare";
+            if (openSendDarePopup) { ImGui.OpenPopup(PopupName); openSendDarePopup = false; }
+
+            bool open = true;
+            if (!ImGui.BeginPopupModal(PopupName, ref open, ImGuiWindowFlags.AlwaysAutoResize)) return;
+
+            var dare = sendDareTarget;
+            if (dare == null) { ImGui.CloseCurrentPopup(); ImGui.EndPopup(); return; }
+
+            ImGui.TextColored(UiGold, $"#{dare.Id:D3}  {dare.Title}");
+            ImGui.TextColored(UiDim, RemotePolicy.DareTypeLabel(dare.Type));
+            ImGui.Spacing();
+
+            var paired = Config.Friends.Where(x => x.State == PairState.Paired).ToList();
+            var eligible = paired.Where(x => SendDareBlocker(x.GrantedToMe, dare).Length == 0).ToList();
+
+            if (!IsOnline)
+            {
+                ImGui.TextColored(UiGold, "You are offline. Turn on \"Online\" on the Friends page first.");
+            }
+            else if (eligible.Count == 0)
+            {
+                ImGui.TextColored(UiDanger, "None of your friends can receive this dare right now.");
+            }
+            else
+            {
+                ImGui.Text("Send to:");
+                sendDareFriendIdx = Math.Clamp(sendDareFriendIdx, 0, eligible.Count - 1);
+                for (int i = 0; i < eligible.Count; i++)
+                    ImGui.RadioButton($"{eligible[i].Name}##sdf{i}", ref sendDareFriendIdx, i);
+
+                var chosen = eligible[sendDareFriendIdx];
+                var g = chosen.GrantedToMe;
+                var modes = new[] { DareDifficulty.Easy, DareDifficulty.Medium, DareDifficulty.Hard }.Where(d => g.AllowsDifficulty(d)).ToList();
+                if (modes.Count > 0 && !modes.Contains((DareDifficulty)sendDareDifficulty)) sendDareDifficulty = (int)modes[0];
+
+                ImGui.Spacing();
+                ImGui.Text("Difficulty:");
+                for (int i = 0; i < modes.Count; i++)
+                {
+                    if (i > 0) ImGui.SameLine();
+                    ImGui.RadioButton($"{modes[i]}##sdd{(int)modes[i]}", ref sendDareDifficulty, (int)modes[i]);
+                }
+
+                ImGui.Spacing();
+                if (UiGlowButton("##sendDareGo", $"Send to {chosen.Name}", new Vector2(220, 34), UiHot))
+                {
+                    SendDareRequest(chosen, dare, (DareDifficulty)sendDareDifficulty);
+                    ImGui.CloseCurrentPopup();
+                }
+                ImGui.SameLine();
+            }
+
+            if (ImGui.Button("Cancel##sendDareCancel", new Vector2(90, 34))) ImGui.CloseCurrentPopup();
+
+            // Friends who cannot take this dare, and why.
+            var blocked = paired.Where(x => SendDareBlocker(x.GrantedToMe, dare).Length > 0).ToList();
+            if (IsOnline && blocked.Count > 0)
+            {
+                ImGui.Spacing();
+                foreach (var x in blocked)
+                    ImGui.TextColored(UiDim, $"{x.Name} {SendDareBlocker(x.GrantedToMe, dare)}.");
+            }
+            ImGui.EndPopup();
+        }
+
+        /// <summary>The prompt shown when a friend sends you one specific dare.</summary>
+        private void DrawSpecificDareRequestOverlay()
+        {
+            if (!hasPendingSpecificDare || pendingSpecificDare == null) { hasPendingSpecificDare = false; return; }
+            var dare = pendingSpecificDare;
+            var friend = Config.Friends.FirstOrDefault(x => x.Id == pendingSpecificFriendId);
+
+            if ((DateTime.UtcNow - pendingSpecificAtUtc).TotalMinutes > 5)
+            {
+                hasPendingSpecificDare = false;
+                if (friend != null && friend.State == PairState.Paired) SendResponse(friend, false, "They did not answer the dare in time.");
+                return;
+            }
+            if (Config.IsDareActive || Config.DarePreparationActive || isSpinningDare || isLocked) return;   // busy right now: it waits (expires after 5 min)
+
+            PushTheme();
+            var flags = ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoCollapse;
+            if (Config.OverlayPinned) flags |= ImGuiWindowFlags.NoMove;
+            if (ImGui.Begin("Dare Challenge###SpecificDareRequest", flags))
+            {
+                ImGui.TextColored(new Vector4(1, 0.4f, 1f, 1), "[ INCOMING DARE ]");
+                ImGui.TextColored(UiAccentLt, $"{pendingSpecificFrom} sent you a dare!");
+                ImGui.Separator(); ImGui.Spacing();
+
+                ImGui.TextColored(UiGold, dare.Title);
+                string length = dare.TotalDurationSeconds > 0 ? $", {dare.TotalDurationSeconds / 60} min {dare.TotalDurationSeconds % 60}s"
+                              : (dare.TargetDistanceMeters > 0 ? $", {dare.TargetDistanceMeters:0} m" : "");
+                ImGui.TextColored(UiDim, RemotePolicy.DareTypeLabel(dare.Type) + length);
+                ImGui.TextWrapped(dare.Description);
+                if (dare.RequiredLocation != DareLocation.Anywhere)
+                    ImGui.TextColored(UiDim, $"Can only be done {DareLocationText(dare.RequiredLocation)}.");
+                ImGui.Spacing();
+
+                var diff = pendingSpecificDifficulty;
+                Vector4 diffColor = diff == DareDifficulty.Hard ? new Vector4(1.0f, 0.3f, 0.3f, 1) : (diff == DareDifficulty.Medium ? new Vector4(1.0f, 0.8f, 0.2f, 1) : new Vector4(0.4f, 1.0f, 0.4f, 1));
+                ImGui.TextColored(diffColor, $"Difficulty: {diff}");
+                if (diff == DareDifficulty.Hard) ImGui.TextWrapped("Accepting will force you into Hard Mode (No Abortion)!");
+                else if (diff == DareDifficulty.Medium) ImGui.TextWrapped("Accepting will put you in Medium Mode (Punishment for Abortion)!");
+                else ImGui.TextWrapped("Easy Mode: You can abort anytime without consequences.");
+                ImGui.Spacing(); ImGui.Spacing();
+
+                if (UiGlowButton("##acceptSpec", "Accept Dare", new Vector2(130, 36), new Vector4(0.2f, 0.6f, 0.3f, 1f)))
+                {
+                    hasPendingSpecificDare = false;
+                    if (!isGlamourerConnected)
+                    {
+                        ChatGui.Print("[Glamour Dares] Glamourer is not connected, so the dare cannot start.");
+                        if (friend != null) SendResponse(friend, false, "They could not take the dare: Glamourer is not available.");
+                    }
+                    else if (!CheckLocationRequirement(ClientState.TerritoryType, dare.RequiredLocation))
+                    {
+                        ChatGui.Print($"[Glamour Dares] That dare can only be done {DareLocationText(dare.RequiredLocation)}.");
+                        if (friend != null) SendResponse(friend, false, $"They could not take the dare: it can only be done {DareLocationText(dare.RequiredLocation)}.");
+                    }
+                    else
+                    {
+                        Config.DareDifficulty = diff;
+                        Config.StatDareCoopAccepted++;
+                        Config.Save();
+                        activeRemoteDareFriendId = pendingSpecificFriendId;   // so the friend hears what happens next
+                        drawDares = true; dareTab = 0; focusDaresNextFrame = true;
+                        PlaySpecificDare(dare);
+                        SendDareUpdate(true, $"They accepted your dare: {DareSummary(dare)} ({diff} mode). They are getting ready.");
+                    }
+                }
+                ImGui.SameLine();
+                if (UiGlowButton("##declineSpec", "Decline", new Vector2(130, 36), new Vector4(0.55f, 0.2f, 0.2f, 1f)))
+                {
+                    hasPendingSpecificDare = false;
+                    if (friend != null && friend.State == PairState.Paired) SendResponse(friend, false, "They declined your dare.");
+                }
+            }
+            ImGui.End();
+            PopTheme();
         }
 
         // ============================================================ House Lock request prompt

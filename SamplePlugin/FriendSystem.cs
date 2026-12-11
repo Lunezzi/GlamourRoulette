@@ -5,7 +5,7 @@ using System.Linq;
 namespace SamplePlugin
 {
     /// <summary>What a friend can ask your plugin to do to you.</summary>
-    public enum RemoteAction { StripRoulette, DareRoulette, HouseLock }
+    public enum RemoteAction { StripRoulette, DareRoulette, HouseLock, SendDare }
 
     /// <summary>Where a friend entry is in the pairing process.</summary>
     public enum PairState
@@ -41,6 +41,9 @@ namespace SamplePlugin
 
         public bool AllowHouseLock { get; set; } = false;
 
+        /// <summary>May send you one specific dare (picked from their own unlocked list). Uses the modes, dare types and length limit below.</summary>
+        public bool AllowSendDare { get; set; } = false;
+
         // Longest lock they may set (Strip Roulette lock time, House Lock and dare length), in minutes.
         public int MaxLockMinutes { get; set; } = 30;
 
@@ -63,6 +66,7 @@ namespace SamplePlugin
             AllowMedium = value;
             AllowHard = value;
             AllowHouseLock = value;
+            AllowSendDare = value;
             AllowedDareTypes = value ? Enum.GetValues<DareType>().ToList() : new List<DareType>();
         }
     }
@@ -111,12 +115,15 @@ namespace SamplePlugin
         public DareDifficulty Difficulty { get; }
         /// <summary>Requested lock length in minutes. 0 = "use my own settings".</summary>
         public int Minutes { get; }
+        /// <summary>Only used by SendDare: the id of the dare that is being sent.</summary>
+        public int DareId { get; }
 
-        public RemoteRequest(RemoteAction action, DareDifficulty difficulty, int minutes)
+        public RemoteRequest(RemoteAction action, DareDifficulty difficulty, int minutes, int dareId = 0)
         {
             Action = action;
             Difficulty = difficulty;
             Minutes = minutes;
+            DareId = dareId;
         }
     }
 
@@ -228,6 +235,24 @@ namespace SamplePlugin
                     if (req.Minutes > p.MaxLockMinutes)
                         return PermissionResult.Deny($"Requested lock ({req.Minutes} min) is longer than the {p.MaxLockMinutes} min limit.");
                     return PermissionResult.Allow();
+
+                case RemoteAction.SendDare:
+                {
+                    if (!p.AllowSendDare)
+                        return PermissionResult.Deny($"{friend.Name} is not allowed to send you specific dares.");
+                    if (!p.AllowsDifficulty(req.Difficulty))
+                        return PermissionResult.Deny($"{friend.Name} is not allowed to use {req.Difficulty} mode.");
+                    var sent = DaresCatalog.Dares.FirstOrDefault(d => d.Id == req.DareId);
+                    if (sent == null)
+                        return PermissionResult.Deny("That dare does not exist in your version of the plugin.");
+                    if (!p.AllowedDareTypes.Contains(sent.Type))
+                        return PermissionResult.Deny($"{friend.Name} is not allowed to send {DareTypeLabel(sent.Type)} dares.");
+                    if (!IsDareTypeEnabledLocally(cfg, sent.Type))
+                        return PermissionResult.Deny("This kind of dare is switched off in your own Dare settings.");
+                    if (sent.TotalDurationSeconds > p.MaxLockMinutes * 60)
+                        return PermissionResult.Deny($"That dare is longer than the {p.MaxLockMinutes} min limit.");
+                    return PermissionResult.Allow();
+                }
 
                 default:
                     return PermissionResult.Deny("Unknown request.");

@@ -151,6 +151,7 @@ namespace SamplePlugin
         [JsonPropertyName("ok")] public bool Ok { get; set; }
         [JsonPropertyName("msg")] public string? Message { get; set; }
         [JsonPropertyName("perms")] public FriendPermissions? Perms { get; set; }
+        [JsonPropertyName("dareid")] public int? DareId { get; set; }       // SendDare: which dare
     }
 
     public sealed class RelayMessage

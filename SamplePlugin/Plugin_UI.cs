@@ -883,10 +883,36 @@ namespace SamplePlugin
             if (saveNeeded) Config.Save();
         }
 
+        // ---- secret code box (appears after clicking the "Dare List & Album" heading 7 times) ----
+        private int secretTitleClicks = 0;
+        private bool showUnlockCodeBox = false;
+        private string unlockCodeInput = "";
+        private string unlockCodeMessage = "";
+
+        private void DrawUnlockCodeBox()
+        {
+            ImGui.TextColored(UiGold, "Secret code:");
+            ImGui.SameLine();
+            ImGui.SetNextItemWidth(220);
+            bool enter = ImGui.InputText("##secretCode", ref unlockCodeInput, 64, ImGuiInputTextFlags.Password | ImGuiInputTextFlags.EnterReturnsTrue);
+            ImGui.SameLine();
+            bool clicked = ImGui.Button("Unlock##secretCode");
+            if (enter || clicked)
+            {
+                if (TryUnlockAllDares(unlockCodeInput)) { showUnlockCodeBox = false; secretTitleClicks = 0; unlockCodeMessage = ""; }
+                else unlockCodeMessage = "Wrong code.";
+                unlockCodeInput = "";
+            }
+            if (unlockCodeMessage.Length > 0) ImGui.TextColored(UiDanger, unlockCodeMessage);
+            ImGui.Spacing();
+        }
+
         private void DrawDareListTab()
         {
             ImGui.TextColored(new Vector4(0.9f, 0.6f, 1.0f, 1), "Dare List & Album");
+            if (ImGui.IsItemClicked()) { secretTitleClicks++; if (secretTitleClicks >= 7) showUnlockCodeBox = true; }
             ImGui.Separator();
+            if (showUnlockCodeBox) DrawUnlockCodeBox();
             ImGui.Spacing();
 
             if (!isGlamourerConnected)
@@ -951,6 +977,13 @@ namespace SamplePlugin
                             }
                             if (Config.IsDareActive || Config.DarePreparationActive || isLocked || isSpinningDare || !isGlamourerConnected) ImGui.EndDisabled();
 
+                            // Send this dare to a friend (they must have allowed it on their Friends page).
+                            ImGui.SameLine();
+                            if (!IsOnline) ImGui.BeginDisabled();
+                            if (ImGui.Button($"Send to friend##send{dare.Id}", new Vector2(150, 30))) { sendDareTarget = dare; openSendDarePopup = true; }
+                            if (!IsOnline) ImGui.EndDisabled();
+                            if (!IsOnline) { ImGui.SameLine(); ImGui.TextColored(UiDim, "(turn on Online in Friends)"); }
+
                             ImGui.Unindent();
                         }
                         ImGui.PopStyleColor();
@@ -964,6 +997,8 @@ namespace SamplePlugin
                 }
                 ImGui.EndChild();
             }
+
+            DrawSendDarePopup();
         }
 
         private void DrawDaresPlaceholders(int tab)

@@ -133,10 +133,17 @@ namespace SamplePlugin
             try
             {
                 var housing = HousingManager.Instance();
-                return housing != null && housing->IsInside();
+                if (housing != null && housing->IsInside()) return true;
             }
+            catch { }
+
+            // The plugin can add its own list of known house interiors (apartments, workshops...).
+            try { return ExtraInsideCheck?.Invoke() ?? false; }
             catch { return false; }
         }
+
+        /// <summary>Set by the plugin: returns true when the current zone is a known house interior.</summary>
+        public Func<bool>? ExtraInsideCheck { get; set; }
 
         /// <summary>
         /// Call once per frame with everything that should currently be blocked.

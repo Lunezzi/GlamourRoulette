@@ -52,10 +52,11 @@ namespace SamplePlugin
         private double remainingLockSeconds = 0;
         private DateTime lastUpdateTime = DateTime.Now;
         private DateTime lastSaveTime = DateTime.MinValue;
-        private DateTime lastLockCheck = DateTime.MinValue;
 
         private DateTime locationViolationStartTime = DateTime.MinValue;
         private bool isViolatingLocation = false;
+        private bool dareSeenInZone = false;              // has the player been in the required place at least once during this dare?
+        private DateTime dutyLeftSince = DateTime.MinValue; // when the player left the duty (Duty dares end shortly after)
 
         private DateTime lastSpeedCheckTime = DateTime.Now;
         private Vector3 lastPlayerPosition = Vector3.Zero;
@@ -89,6 +90,7 @@ namespace SamplePlugin
         private LockingApplyDesign applyDesignIpc;
         private GlamourLock glamourLock;
         private PresetWatcher presetWatcher;
+        private StripWatcher stripWatcher;
 
         private string inputHoursStr = "0";
         private string inputMinutesStr = "0";
@@ -126,9 +128,11 @@ namespace SamplePlugin
             this.PluginInterface = pluginInterface; this.CommandManager = commandManager; this.Framework = framework; this.ClientState = clientState; this.ChatGui = chatGui; this.Condition = condition; this.ObjectTable = objectTable;
             this.Config = this.PluginInterface.GetPluginConfig() as Configuration ?? new Configuration(); this.Config.Initialize(this.PluginInterface);
             this.hardLock = new HardLock(gameInterop, keyState, pluginLog, chatGui, addonLifecycle);
+            this.hardLock.ExtraInsideCheck = () => IndoorHousingIds.Contains(this.ClientState.TerritoryType);
             this.glamourLock = new GlamourLock(pluginInterface);
             this.presetWatcher = new PresetWatcher(pluginInterface);
-            if (!this.Config.IsCurrentlyLocked && !this.Config.IsDareActive) this.glamourLock.ReleaseAll(); // clear a leftover lock from a crash
+            this.stripWatcher = new StripWatcher(pluginInterface);
+            this.glamourLock.ReleaseAll(); // stripping no longer uses Glamourer's lock: clear any lock left behind by an older version or a crash
 
             if (this.Config.SlotLossCounts == null) this.Config.SlotLossCounts = new Dictionary<ApiEquipSlot, int>();
             foreach (ApiEquipSlot slot in Enum.GetValues(typeof(ApiEquipSlot))) { if (!this.Config.SlotLossCounts.ContainsKey(slot)) this.Config.SlotLossCounts[slot] = 0; }
@@ -186,26 +190,122 @@ namespace SamplePlugin
             }
 
             this.PluginInterface.UiBuilder.Draw += DrawHouseLockRequestOverlay;
+            this.PluginInterface.UiBuilder.Draw += DrawSpecificDareRequestOverlay;
             InitOnline(pluginLog);
         }
 
-        // NEW ID
-        private bool IsCity(uint id) { uint[] cityIds = { 128, 129, 130, 131, 132, 133, 418, 419, 628, 819, 820, 962, 963, 1185, 1186 }; return cityIds.Contains(id); }
-        private bool IsIndoorHousing(uint id) { uint[] indoorIds = { 282, 283, 284, 342, 343, 344, 345, 346, 347, 642, 643, 644, 980, 981, 982, 384, 385, 386, 653, 983, 177, 178, 179, 285, 425, 884, 1010, 1125 }; return indoorIds.Contains(id); }
+        // ------------------------------------------------------------------------------------------
+        // LOCATIONS. Territory IDs below were checked against the game's own TerritoryType table.
+        // ------------------------------------------------------------------------------------------
+        // Cities and other public hubs (Limsa, Ul'dah, Gridania, Ishgard, Idyllshire, Rhalgr's Reach, Kugane,
+        // Doman Enclave, Crystarium, Eulmore, Old Sharlayan, Radz-at-Han, Tuliyollal, Solution Nine, The Firmament).
+        private static readonly HashSet<uint> CityIds = new HashSet<uint>
+        {
+            128, 129, 130, 131, 132, 133, 418, 419, 478, 628, 635, 759, 819, 820, 886, 962, 963, 1185, 1186
+        };
+
+        // Inside a house: cottage / house / mansion, FC private chambers, FC workshop and apartment rooms
+        // for Mist, Lavender Beds, Goblet, Shirogane and Empyreum.
+        private static readonly HashSet<uint> IndoorHousingIds = new HashSet<uint>
+        {
+            282, 283, 284, 384, 423, 608,        // Mist
+            342, 343, 344, 385, 425, 609,        // Lavender Beds
+            345, 346, 347, 386, 424, 610,        // The Goblet
+            649, 650, 651, 652, 653, 655,        // Shirogane
+            980, 981, 982, 983, 984, 999         // Empyreum
+        };
+
+        // The outdoor housing wards (the yard / plot area).
+        private static readonly HashSet<uint> HousingYardIds = new HashSet<uint> { 339, 340, 341, 641, 979 };
+
+        private bool IsCity(uint id) => CityIds.Contains(id);
+
+        // Indoor = a known house interior, OR the game itself says you are standing inside a house.
+        private bool IsIndoorHousing(uint id) => IndoorHousingIds.Contains(id) || (id == ClientState.TerritoryType && hardLock.IsInsideHouse());
+
         private bool CheckLocationRequirement(uint territoryId, DareLocation requirement)
         {
             if (requirement == DareLocation.Anywhere) return true;
             if (requirement == DareLocation.CityOnly) return IsCity(territoryId);
             if (requirement == DareLocation.HousingIndoorOnly) return IsIndoorHousing(territoryId);
-            if (requirement == DareLocation.HousingYardOnly) return IsIndoorHousing(territoryId) == false && (territoryId >= 339 && territoryId <= 341 || territoryId == 641 || territoryId == 979);
+            if (requirement == DareLocation.HousingYardOnly) return HousingYardIds.Contains(territoryId);
             if (requirement == DareLocation.DutyOnly) return Condition[ConditionFlag.BoundByDuty];
+            return true;
+        }
+
+        // ------------------------------------------------------------------------------------------
+        // Progressive Strip: which slot goes next.
+        // ------------------------------------------------------------------------------------------
+        private ApiEquipSlot PickProgressiveSlot(DareDef dare)
+        {
+            var remaining = Config.RemainingSlotsToStrip;
+
+            // "Top-Down Exposure": strictly in the order listed (head, chest, gloves).
+            if (dare.Id == 3)
+            {
+                foreach (var s in dare.TargetSlots) if (remaining.Contains(s)) return s;
+            }
+
+            // "Accessory First": jewellery goes first, then the clothes.
+            if (dare.Id == 6)
+            {
+                var acc = remaining.Where(s => DaresCatalog.AccsOnly.Contains(s)).ToList();
+                if (acc.Count > 0) return acc[rnd.Next(acc.Count)];
+            }
+
+            // Every other progressive dare: fate picks at random.
+            return remaining[rnd.Next(remaining.Count)];
+        }
+
+        // ------------------------------------------------------------------------------------------
+        // /roulette where  - tells you what the plugin thinks about the zone you are standing in.
+        // ------------------------------------------------------------------------------------------
+        private void ReportWhere()
+        {
+            uint t = ClientState.TerritoryType;
+            string Yn(bool b) => b ? "YES" : "no";
+            bool city = CheckLocationRequirement(t, DareLocation.CityOnly);
+            bool indoor = CheckLocationRequirement(t, DareLocation.HousingIndoorOnly);
+            bool yard = CheckLocationRequirement(t, DareLocation.HousingYardOnly);
+            bool duty = CheckLocationRequirement(t, DareLocation.DutyOnly);
+            ChatGui.Print($"[Where] Zone ID {t}  |  City: {Yn(city)}  |  Inside a house: {Yn(indoor)}  |  Housing yard: {Yn(yard)}  |  In a duty: {Yn(duty)}");
+
+            var here = DaresCatalog.Dares.Where(d => RemotePolicy.IsDareTypeEnabledLocally(Config, d.Type) && CheckLocationRequirement(t, d.RequiredLocation)).ToList();
+            int specific = here.Count(d => d.RequiredLocation != DareLocation.Anywhere);
+            ChatGui.Print($"[Where] {here.Count} dares can roll here ({specific} of them only appear in this kind of place). Dare types switched off in your settings are not counted.");
+            if (!city && !indoor && !yard && !duty)
+                ChatGui.Print("[Where] This zone is not a city, house, housing yard or duty, so only 'Anywhere' dares will roll. If this is wrong, send me the Zone ID above.");
+        }
+
+        // ------------------------------------------------------------------------------------------
+        // SECRET CODE: unlocks every dare in the Dare List.
+        // Ways to use it: type it in the box that appears when you click the "Dare List & Album" heading 7 times,
+        // or use the command  /roulette unlockall <code>.
+        // To use your own password, change the text between the quotes on the next line.
+        // ------------------------------------------------------------------------------------------
+        private const string UnlockPassword = "glamouradmin";
+
+        private bool TryUnlockAllDares(string attempt)
+        {
+            if (!string.Equals((attempt ?? "").Trim(), UnlockPassword, StringComparison.OrdinalIgnoreCase)) return false;
+            foreach (var d in DaresCatalog.Dares)
+                if (!Config.UnlockedDares.Contains(d.Id)) Config.UnlockedDares.Add(d.Id);
+            Config.Save();
+            ChatGui.Print("[Glamour Games] All dares are now unlocked in the Dare List!");
             return true;
         }
 
         private void ForceCompleteDare()
         {
+            if (activeRemoteDareFriendId != Guid.Empty)
+            {
+                string doneTitle = activeDareObj?.Title ?? "the dare";
+                SendDareUpdate(remoteDareEndedOk, remoteDareEndedOk ? $"They completed \"{doneTitle}\"!" : $"They stopped \"{doneTitle}\" early.");
+                activeRemoteDareFriendId = Guid.Empty;
+            }
+            remoteDareEndedOk = false;
             if (Config.IsDareActive) { lastSpinResult = "[D] Dare Completed"; Config.LastSpinResultText = lastSpinResult; }
-            Config.IsDareActive = false; activeDareObj = null; Config.ActiveOutfitDarePreset = Guid.Empty; Config.HasFailedLocationDare = false; Config.AccumulatedDistance = 0f;
+            Config.IsDareActive = false; activeDareObj = null; Config.ActiveOutfitDarePreset = Guid.Empty; Config.HasFailedLocationDare = false; Config.AccumulatedDistance = 0f; isViolatingLocation = false; dareSeenInZone = false; dutyLeftSince = DateTime.MinValue;
             isLocked = false; lockedSlots = Array.Empty<ApiEquipSlot>(); remainingLockSeconds = 0; Config.IsCurrentlyLocked = false; Config.RemainingLockTimeSeconds = 0; Config.LockedSlots = Array.Empty<ApiEquipSlot>(); Config.Save();
         }
 
@@ -227,14 +327,9 @@ namespace SamplePlugin
             // CHEAT CODE / ADMIN MODE
             if (ObjectTable.LocalPlayer != null && senderText == ObjectTable.LocalPlayer.Name.TextValue)
             {
-                if (msgText == System.Text.Encoding.UTF8.GetString(Convert.FromBase64String("Z2xhbW91cmFkbWlu")))
+                if (msgText == UnlockPassword.ToLowerInvariant())
                 {
-                    foreach (var d in DaresCatalog.Dares)
-                    {
-                        if (!Config.UnlockedDares.Contains(d.Id)) Config.UnlockedDares.Add(d.Id);
-                    }
-                    Config.Save();
-                    ChatGui.Print("[Glamour Games] Admin Mode: All Dares unlocked in the Album!");
+                    TryUnlockAllDares(UnlockPassword);
                     return;
                 }
             }
@@ -348,9 +443,19 @@ namespace SamplePlugin
                 validDares = validDares.Where(d => remoteFilter.Contains(d.Type) &&
                     (remoteDareMaxSeconds <= 0 || d.TotalDurationSeconds <= remoteDareMaxSeconds)).ToList();
                 remoteDareTypeFilter = null;
+                activeRemoteDareFriendId = pendingDareRequesterFriendId;     // remember who asked, to tell them what happens
+                pendingDareRequesterFriendId = Guid.Empty;
             }
+            else activeRemoteDareFriendId = Guid.Empty;
 
-            if (validDares.Count == 0) { ChatGui.Print("[Glamour Dares] No dare matches what is allowed here."); return; }
+            if (validDares.Count == 0)
+            {
+                ChatGui.Print("[Glamour Dares] No dare matches what is allowed here.");
+                SendDareUpdate(false, "They accepted, but no dare could be rolled (nothing matches what is allowed for you where they are).");
+                activeRemoteDareFriendId = Guid.Empty;
+                return;
+            }
+            SendDareUpdate(true, "They accepted the challenge. Rolling a dare...");
 
             Config.StatDareSpins++;
             Config.Save();
@@ -364,6 +469,7 @@ namespace SamplePlugin
         private void ExecuteSafeword()
         {
             glamourLock.ReleaseAll();
+            activeRemoteDareFriendId = Guid.Empty; pendingDareRequesterFriendId = Guid.Empty;   // the safeword is private: nothing is sent to the friend
             Config.HouseLockActive = false;
             Config.HouseLockEndTime = DateTime.MinValue;
             hardLock.EmergencyRelease();
@@ -415,6 +521,7 @@ namespace SamplePlugin
                 }
             }
             Config.PendingDareId = pendingDareObj!.Id; Config.DarePreparationActive = true; Config.DarePreparationStartTime = DateTime.Now; Config.Save();
+            SendDareUpdate(true, "Rolled: " + DareSummary(pendingDareObj!) + $" ({Config.DareDifficulty} mode) - waiting for them to accept.");
         }
 
         private void PlaySpecificDare(DareDef dare)
@@ -434,7 +541,16 @@ namespace SamplePlugin
         }
 
         private void AcceptPendingDare() { Config.DarePreparationActive = false; Config.PendingDareId = -1; if (pendingDareObj != null) AcceptDare(pendingDareObj); Config.Save(); }
-        private void DeclinePendingDare() { Config.DarePreparationActive = false; Config.PendingDareId = -1; pendingDareObj = null; Config.Save(); }
+        private void DeclinePendingDare()
+        {
+            // Only while the dare was still waiting for an answer; stopping a running dare is reported by ForceCompleteDare.
+            if (Config.DarePreparationActive && pendingDareObj != null && activeRemoteDareFriendId != Guid.Empty)
+            {
+                SendDareUpdate(false, $"They backed out of \"{pendingDareObj.Title}\".");
+                activeRemoteDareFriendId = Guid.Empty;
+            }
+            Config.DarePreparationActive = false; Config.PendingDareId = -1; pendingDareObj = null; Config.Save();
+        }
 
         private void PunishAndDeclineDare()
         {
@@ -456,7 +572,8 @@ namespace SamplePlugin
         private void AcceptDare(DareDef dare)
         {
             if (isSpinning || isRevealing) return;
-            activeDareObj = dare; Config.ActiveDareId = dare.Id; Config.DareStartTime = DateTime.Now; Config.IsDareActive = true; Config.DarePenaltyCount = 0; Config.HasFailedLocationDare = false; Config.AccumulatedDistance = 0f; isViolatingLocation = false; locationViolationStartTime = DateTime.MinValue; pendingStripTime = DateTime.MinValue;
+            SendDareUpdate(true, $"They accepted \"{dare.Title}\". The dare has started!");
+            activeDareObj = dare; Config.ActiveDareId = dare.Id; Config.DareStartTime = DateTime.Now; Config.IsDareActive = true; Config.DarePenaltyCount = 0; Config.HasFailedLocationDare = false; Config.AccumulatedDistance = 0f; isViolatingLocation = false; locationViolationStartTime = DateTime.MinValue; pendingStripTime = DateTime.MinValue; dareSeenInZone = false; dutyLeftSince = DateTime.MinValue;
 
             Config.LastRussianRouletteTick = DateTime.Now;
             Config.PublicSpeakerCount = 0;
@@ -559,11 +676,13 @@ namespace SamplePlugin
             Config.IsCurrentlyLocked = isLocked; Config.RemainingLockTimeSeconds = remainingLockSeconds; Config.LockedSlots = lockedSlots; Config.LastSpinResultText = lastSpinResult; Config.IsCatastropheState = isCatastrophe; Config.IsForfeitState = isForfeit; Config.Save();
         }
 
+        // Takes the item off by applying "nothing" (item id 0) WITHOUT Glamourer's lock, so mods keep working.
+        // The StripWatcher (see OnFrameworkUpdate) puts "nothing" back if something changes the slot.
         private void StripSlot(ApiEquipSlot slot)
         {
             if (!ClientState.IsLoggedIn || !isGlamourerConnected) return;
             // CORRECTED
-            try { var stripResult = setItemIpc.Invoke(0, slot, 0ul, new List<byte> { 0, 0 }, GlamourKey.Value, ApplyFlag.Lock); if (stripResult == GlamourerApiEc.InvalidKey) ChatGui.PrintError("[Glamour Roulette] Your Glamourer outfit is locked by another plugin, so it could not be changed."); } catch (Exception ex) { ChatGui.PrintError($"[Glamour Roulette Error] {ex.Message}"); }
+            try { var stripResult = setItemIpc.Invoke(0, slot, 0ul, new List<byte> { 0, 0 }); if (stripResult == GlamourerApiEc.InvalidKey) ChatGui.PrintError("[Glamour Roulette] Your Glamourer outfit is locked by another plugin, so it could not be changed."); } catch (Exception ex) { ChatGui.PrintError($"[Glamour Roulette Error] {ex.Message}"); }
         }
 
         private bool isFirstFrame = true;
@@ -580,7 +699,7 @@ namespace SamplePlugin
             if (Config.IsDareActive && Config.ActiveOutfitDarePreset != Guid.Empty)
             {
                 presetWatcher.EnsureWatching(Config.ActiveOutfitDarePreset);
-                presetWatcher.Update(g => { try { applyDesignIpc.Invoke(g, 0); } catch { } }, msg => ChatGui.Print(msg));
+                presetWatcher.Update(g => { try { applyDesignIpc.Invoke(g, 0); } catch { } stripWatcher.RequestReenforce(); }, msg => ChatGui.Print(msg));
             }
             else presetWatcher.Stop();
 
@@ -775,13 +894,84 @@ namespace SamplePlugin
                     }
                 }
 
-                bool isCompleted = false;
+                // ---- PROGRESSIVE STRIP: every IntervalSeconds, SlotsPerStep pieces are taken ----
+                if (activeDareObj.Type == DareType.ProgressiveStrip && activeDareObj.IntervalSeconds > 0
+                    && (now - Config.LastProgressiveStep).TotalSeconds >= activeDareObj.IntervalSeconds)
+                {
+                    Config.LastProgressiveStep = now;
+                    for (int stepNo = 0; stepNo < activeDareObj.SlotsPerStep && Config.RemainingSlotsToStrip.Count > 0; stepNo++)
+                    {
+                        var progSlot = PickProgressiveSlot(activeDareObj);
+                        Config.RemainingSlotsToStrip.Remove(progSlot);
+                        StripSlot(progSlot);
+                        if (Config.SlotLossCounts.ContainsKey(progSlot)) Config.SlotLossCounts[progSlot]++;
+                        var progLocked = lockedSlots.ToList(); if (!progLocked.Contains(progSlot)) progLocked.Add(progSlot);
+                        lockedSlots = progLocked.ToArray(); Config.LockedSlots = lockedSlots; isLocked = true;
+                        if (Config.EnableDareChatAlerts) ChatGui.Print($"[Glamour Dares] Fate claimed your {GetFriendlySlotName(progSlot)}!");
+                    }
+                    Config.Save();
+                }
+
+                // ---- LOCATION GUARD + DUTY END ----
+                // Skipped while zoning (loading screens), so crossing a zone line never counts as leaving.
+                bool dutyOver = false;
+                if (activeDareObj.RequiredLocation != DareLocation.Anywhere
+                    && !Condition[ConditionFlag.BetweenAreas] && !Condition[ConditionFlag.BetweenAreas51])
+                {
+                    bool inZone = CheckLocationRequirement(ClientState.TerritoryType, activeDareObj.RequiredLocation);
+                    if (inZone)
+                    {
+                        dareSeenInZone = true;
+                        isViolatingLocation = false;
+                        dutyLeftSince = DateTime.MinValue;
+                    }
+                    else if (activeDareObj.RequiredLocation == DareLocation.DutyOnly)
+                    {
+                        // Duty dares are over as soon as you have left the duty (10 second grace).
+                        if (dareSeenInZone)
+                        {
+                            if (dutyLeftSince == DateTime.MinValue) dutyLeftSince = now;
+                            else if ((now - dutyLeftSince).TotalSeconds >= 10)
+                            {
+                                dutyOver = true;
+                                ChatGui.Print("[Glamour Dares] You left the duty. The dare is over!");
+                            }
+                        }
+                    }
+                    else
+                    {
+                        // 15 seconds out of bounds = one penalty, then the next 15 seconds count again.
+                        if (!isViolatingLocation) { isViolatingLocation = true; locationViolationStartTime = now; }
+                        else if ((now - locationViolationStartTime).TotalSeconds >= 15)
+                        {
+                            locationViolationStartTime = now;
+                            Config.HasFailedLocationDare = true;
+                            if (activeDareObj.TargetDistanceMeters > 0)
+                            {
+                                Config.AccumulatedDistance = Math.Max(0f, Config.AccumulatedDistance - 10f);
+                                lastPenaltyTime = now;
+                                if (Config.EnableDareChatAlerts) ChatGui.Print("[Glamour Dares] Wrong location! PENALTY: -10 Meters.");
+                            }
+                            else if (activeDareObj.TotalDurationSeconds > 0)
+                            {
+                                int penLoc = EscalateSeconds(60);
+                                Config.DareStartTime = Config.DareStartTime.AddSeconds(penLoc);
+                                lastPenaltyTime = now;
+                                if (Config.EnableDareChatAlerts) ChatGui.Print($"[Glamour Dares] Wrong location! PENALTY: +{penLoc} Seconds.");
+                            }
+                            Config.Save();
+                        }
+                    }
+                }
+
+                bool isCompleted = dutyOver;
                 if (activeDareObj.TargetDistanceMeters > 0) { if (Config.AccumulatedDistance >= activeDareObj.TargetDistanceMeters) isCompleted = true; }
                 else if (activeDareObj.TotalDurationSeconds > 0) { if ((now - Config.DareStartTime).TotalSeconds >= activeDareObj.TotalDurationSeconds) isCompleted = true; }
 
                 if (isCompleted)
                 {
                     if (!Config.UnlockedDares.Contains(activeDareObj.Id)) { Config.UnlockedDares.Add(activeDareObj.Id); }
+                    remoteDareEndedOk = true;
                     ForceCompleteDare();
                     if (Config.EnableDareChatAlerts) ChatGui.Print("[Glamour Roulette] Dare Completed Successfully!");
                 }
@@ -789,10 +979,9 @@ namespace SamplePlugin
 
             if (isLocked && ClientState.IsLoggedIn)
             {
-                if ((now - lastLockCheck).TotalMilliseconds > 500)
-                {
-                    lastLockCheck = now; foreach (var slot in lockedSlots) StripSlot(slot);
-                }
+                // Keep the stripped slots empty without Glamourer's lock: the watcher notices a change and takes the item off again.
+                stripWatcher.SetSlots(lockedSlots);
+                stripWatcher.Update(slots => { foreach (var s in slots) StripSlot(s); }, msg => ChatGui.Print(msg));
 
                 if (remainingLockSeconds > 0) remainingLockSeconds -= dt;
                 Config.StatTimeLocked += dt;
@@ -804,6 +993,8 @@ namespace SamplePlugin
                 }
             }
 
+            if (!isLocked || !ClientState.IsLoggedIn) stripWatcher.Stop();
+
             if ((now - lastSaveTime).TotalSeconds > 10)
             {
                 Config.LastPluginSaveTime = now;
@@ -814,7 +1005,7 @@ namespace SamplePlugin
             }
         }
 
-        private void OpenUI() { drawHub = true; }
+        private void OpenUI() { drawHub = true; shellMinimized = false; }
         private void OnCommand(string command, string args)
         {
             string a = (args ?? "").Trim().ToLower();
@@ -825,9 +1016,16 @@ namespace SamplePlugin
                 glamourLock.ReleaseAll();
                 return;
             }
+            if (a.StartsWith("unlockall"))
+            {
+                // /roulette unlockall <password>   (slash commands are not shown to other players)
+                if (!TryUnlockAllDares(a.Substring("unlockall".Length).Trim())) ChatGui.Print("[Glamour Games] Wrong code.");
+                return;
+            }
             if (a == "locktest") { hardLock.StartTest(15, LockFlags.Movement | LockFlags.Teleport); return; }
             if (a == "housetest") { hardLock.StartTest(30, LockFlags.Teleport | LockFlags.HouseExit); return; }
             if (a == "lockdebug") { hardLock.ToggleDebug(); return; }
+            if (a == "where") { ReportWhere(); return; }
             if (a.StartsWith("houselock"))
             {
                 int m = 30;
@@ -836,6 +1034,7 @@ namespace SamplePlugin
                 StartHouseLock(m);
                 return;
             }
+            if (drawHub && shellMinimized) { shellMinimized = false; return; }   // minimised: the command brings it back
             drawHub = !drawHub;
         }
 
@@ -860,6 +1059,7 @@ namespace SamplePlugin
         {
             DisposeOnline();
             this.PluginInterface.UiBuilder.Draw -= DrawHouseLockRequestOverlay;
+            this.PluginInterface.UiBuilder.Draw -= DrawSpecificDareRequestOverlay;
             this.hardLock.Dispose();
             this.glamourLock.ReleaseAll();
             this.PluginInterface.UiBuilder.Draw -= DrawCoopOverlay; this.PluginInterface.UiBuilder.Draw -= DrawDareCoopOverlay; this.ChatGui.ChatMessage -= OnChatMessage;
